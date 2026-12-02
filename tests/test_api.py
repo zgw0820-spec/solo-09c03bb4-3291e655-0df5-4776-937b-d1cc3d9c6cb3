@@ -202,3 +202,131 @@ def test_index_page_renders(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "线程等待时段核查" in r.text
+
+
+# ---------------------------------------------------------------------------
+# Pinned cut-in selection: same-instant dual-core switch-ins and re-uploads
+# ---------------------------------------------------------------------------
+
+SAME_INSTANT_CORE0 = csv(
+    "0,1.0,app,7,sched_switch,S,idle,0",
+    "0,2.0,app,7,sched_wakeup",
+    "0,5.0,idle,0,sched_switch,R,app,7",
+)
+SAME_INSTANT_CORE1 = csv(
+    "1,1.5,app,7,sched_wakeup",
+    "1,5.0,idle,1,sched_switch,R,app,7",
+)
+
+
+def _seed_same_instant(client):
+    assert upload(client, "0", 0, 10, SAME_INSTANT_CORE0).status_code == 200
+    assert upload(client, "1", 0, 10, SAME_INSTANT_CORE1).status_code == 200
+
+
+def _cut_in_ids(client, core):
+    ci = client.get("/api/captures/demo/cut-ins", params={"thread": "app", "pid": 7}).json()["cut_ins"]
+    return [c["id"] for c in ci if c["core"] == str(core)]
+
+
+def test_cut_ins_carry_distinct_ids_for_same_instant(client):
+    _seed_same_instant(client)
+    ci = client.get("/api/captures/demo/cut-ins", params={"thread": "app", "pid": 7}).json()["cut_ins"]
+    assert {c["ts"] for c in ci} == {5.0}
+    assert {c["core"] for c in ci} == {"0", "1"}
+    assert len({c["id"] for c in ci}) == 2
+
+
+def test_pinned_query_returns_selected_core(client):
+    _seed_same_instant(client)
+    for core in (0, 1):
+        token = _cut_in_ids(client, core)[0]
+        r = client.get(
+            "/api/captures/demo/waits",
+            params={"thread": "app", "pid": 7, "cut_in_id": token},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["target_core"] == str(core)
+        assert body["end_ts"] == 5.0
+
+
+def test_manual_ts_query_keeps_legacy_rule(client):
+    _seed_same_instant(client)
+    r = client.get("/api/captures/demo/waits", params={"thread": "app", "pid": 7, "ts": 5.0})
+    assert r.status_code == 200
+    assert r.json()["end_ts"] == 5.0  # latest <= ts; core chosen by record order as before
+
+
+def test_waits_requires_ts_or_pin(client):
+    _seed_same_instant(client)
+    r = client.get("/api/captures/demo/waits", params={"thread": "app", "pid": 7})
+    assert r.status_code == 422
+
+
+def test_pinned_record_deleted_returns_409_not_earlier_cut_in(client):
+    _seed_same_instant(client)
+    token = _cut_in_ids(client, 1)[0]
+    # Re-upload both cores without the 5.0 switch-ins, keeping an earlier 3.0 one.
+    upload(client, "0", 0, 10, csv(
+        "0,1.0,app,7,sched_switch,S,idle,0",
+        "0,2.0,app,7,sched_wakeup",
+        "0,3.0,idle,0,sched_switch,R,app,7",
+    ))
+    upload(client, "1", 0, 10, csv(
+        "1,1.5,app,7,sched_wakeup",
+        "1,3.0,idle,1,sched_switch,R,app,7",
+    ))
+    r = client.get(
+        "/api/captures/demo/waits",
+        params={"thread": "app", "pid": 7, "cut_in_id": token},
+    )
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "cut-in-stale"
+    # legacy ts query on the same data answers with the earlier switch-in
+    legacy = client.get("/api/captures/demo/waits", params={"thread": "app", "pid": 7, "ts": 5.0}).json()
+    assert legacy["end_ts"] == 3.0
+
+
+def test_pinned_record_rewritten_returns_409(client):
+    _seed_same_instant(client)
+    token = _cut_in_ids(client, 0)[0]
+    upload(client, "0", 0, 10, csv(
+        "0,1.0,app,7,sched_switch,S,idle,0",
+        "0,2.0,app,7,sched_wakeup",
+        "0,5.0,other,9,sched_switch,S,app,7",
+    ))
+    r = client.get(
+        "/api/captures/demo/waits",
+        params={"thread": "app", "pid": 7, "cut_in_id": token},
+    )
+    assert r.status_code == 409
+
+
+def test_pinned_record_kept_only_in_overlapping_patch_recomputes(client):
+    _seed_same_instant(client)
+    token = _cut_in_ids(client, 1)[0]
+    # Replace the core-1 full excerpt with the SAME range (old row retires and
+    # the 5.0 line is gone from it), then heal via a separate overlapping patch
+    # carrying the identical record.
+    upload(client, "1", 0, 10, csv("1,1.5,app,7,sched_wakeup"))
+    upload(client, "1", 4.5, 6.0, csv("1,5.0,idle,1,sched_switch,R,app,7"))
+    r = client.get(
+        "/api/captures/demo/waits",
+        params={"thread": "app", "pid": 7, "cut_in_id": token},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["target_core"] == "1" and body["end_ts"] == 5.0
+    assert body["status"] == "timed"
+
+
+def test_garbage_pin_returns_409(client):
+    _seed_same_instant(client)
+    r = client.get(
+        "/api/captures/demo/waits",
+        params={"thread": "app", "pid": 7, "cut_in_id": "%%%not-base64"},
+    )
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "cut-in-stale"

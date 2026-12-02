@@ -76,3 +76,104 @@ def test_bad_csv_keeps_old_result(client):
     )
     assert bad.status_code == 422
     assert wait(client) == before
+
+
+# ---------------------------------------------------------------------------
+# Shipped same-instant / re-upload demo samples
+# ---------------------------------------------------------------------------
+
+SI = [
+    "sameinstant_core0_full.csv",
+    "sameinstant_core1_full.csv",
+    "sameinstant_core1_no_cutin.csv",
+    "sameinstant_core1_patch_4.5-6.0.csv",
+    "sameinstant_core1_patch_empty_4.5-6.0.csv",
+    "sameinstant_core1_rewrite_4.5-6.0.csv",
+]
+
+
+def _up_named(client, cid, core, start, end, name, gaps=""):
+    body = (SAMPLES / name).read_bytes()
+    return client.post(
+        f"/api/captures/{cid}/segments",
+        data={"core": str(core), "covered_start": str(start), "covered_end": str(end), "gaps": gaps},
+        files={"file": (name, body, "text/csv")},
+    )
+
+
+def _pins(client, cid):
+    data = client.get(f"/api/captures/{cid}/cut-ins", params={"thread": "worker", "pid": 4242}).json()["cut_ins"]
+    assert {c["ts"] for c in data} == {5.0}
+    return {c["core"]: c["id"] for c in data}
+
+
+def _pin_wait(client, cid, token):
+    return client.get(
+        f"/api/captures/{cid}/waits",
+        params={"thread": "worker", "pid": 4242, "cut_in_id": token},
+    )
+
+
+def test_samples_same_instant_pins_each_core(client):
+    assert _up_named(client, "same", 0, 0, 8, SI[0]).status_code == 200
+    assert _up_named(client, "same", 1, 0, 8, SI[1]).status_code == 200
+    pins = _pins(client, "same")
+    assert set(pins) == {"0", "1"} and pins["0"] != pins["1"]
+    for core in ("0", "1"):
+        body = _pin_wait(client, "same", pins[core]).json()
+        assert body["end_ts"] == 5.0
+        assert body["target_core"] == core
+        assert body["status"] == "timed"
+    # manual timestamp keeps the legacy latest<=ts rule
+    legacy = client.get(
+        "/api/captures/same/waits", params={"thread": "worker", "pid": 4242, "ts": 5.0}
+    ).json()
+    assert legacy["end_ts"] == 5.0
+
+
+def test_samples_patch_only_copy_keeps_pin_alive(client):
+    _up_named(client, "shift", 0, 0, 8, SI[0])
+    _up_named(client, "shift", 1, 0, 8, SI[1])
+    token = _pins(client, "shift")["1"]
+    # replace full core-1 excerpt (cut-in line gone from it), then patch over it
+    assert _up_named(client, "shift", 1, 0, 8, SI[2]).status_code == 200
+    assert _up_named(client, "shift", 1, 4.5, 6.0, SI[3]).status_code == 200
+    body = _pin_wait(client, "shift", token)
+    assert body.status_code == 200
+    data = body.json()
+    assert data["target_core"] == "1" and data["end_ts"] == 5.0 and data["status"] == "timed"
+
+
+def test_samples_deleted_cut_in_is_409_not_earlier_record(client):
+    _up_named(client, "shift", 0, 0, 8, SI[0])
+    _up_named(client, "shift", 1, 0, 8, SI[1])
+    token = _pins(client, "shift")["1"]
+    _up_named(client, "shift", 1, 0, 8, SI[2])
+    _up_named(client, "shift", 1, 4.5, 6.0, SI[3])
+    # same-range patch replacement removes the cut-in record from the evidence
+    assert _up_named(client, "shift", 1, 4.5, 6.0, SI[4]).status_code == 200
+    r = _pin_wait(client, "shift", token)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "cut-in-stale"
+    # the candidate list no longer offers the deleted record
+    remaining = client.get(
+        "/api/captures/shift/cut-ins", params={"thread": "worker", "pid": 4242}
+    ).json()["cut_ins"]
+    assert all(c["id"] != token for c in remaining)
+
+
+def test_samples_rewritten_cut_in_is_409(client):
+    _up_named(client, "rw", 0, 0, 8, SI[0])
+    _up_named(client, "rw", 1, 0, 8, SI[1])
+    token = _pins(client, "rw")["1"]
+    # retire the full core-1 excerpt (original 5.0 line gone), then a patch
+    # brings back the same instant with a rewritten switched-out line
+    assert _up_named(client, "rw", 1, 0, 8, SI[2]).status_code == 200
+    assert _up_named(client, "rw", 1, 4.5, 6.0, SI[5]).status_code == 200
+    r = _pin_wait(client, "rw", token)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "cut-in-stale"
+    # the rewritten line is a *different* record and is itself pinnable now
+    new_token = _pins(client, "rw")["1"]
+    assert new_token != token
+    assert _pin_wait(client, "rw", new_token).status_code == 200

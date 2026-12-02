@@ -19,8 +19,11 @@ upload heal a dropped-record hole.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
 import io
+import json
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -43,6 +46,64 @@ class Record:
     prev_state: str | None
     next_task: str | None
     next_pid: int | None
+
+    def identity(self) -> tuple:
+        """Full event identity, including the switch line's prev_state/from task.
+
+        Two excerpts that overlap carry the same line as equal records, and
+        union/dedup keeps them as one event. A replacement that rewrites any
+        field (e.g. the switched-out thread's prev_state) becomes a *different*
+        identity, so a UI selection pinned to the old record can be detected as
+        stale instead of silently describing another event.
+        """
+        return (
+            self.cpu,
+            self.ts,
+            self.task,
+            self.pid,
+            self.event,
+            self.prev_state,
+            self.next_task,
+            self.next_pid,
+        )
+
+
+def encode_cut_in_id(record: Record) -> str:
+    """Opaque, URL-safe token pinning one concrete switch-in record."""
+    raw = json.dumps(list(record.identity()), separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+class CutInTokenError(ValueError):
+    """Raised when a cut-in pin token is malformed or describes no record."""
+
+
+def decode_cut_in_id(token: str) -> tuple:
+    """Inverse of :func:`encode_cut_in_id`; raises :class:`CutInTokenError`."""
+    if not token:
+        raise CutInTokenError("empty cut-in id")
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CutInTokenError("malformed cut-in id") from exc
+    if not isinstance(data, list) or len(data) != 8:
+        raise CutInTokenError("malformed cut-in id")
+    cpu, ts, task, pid, event, prev_state, next_task, next_pid = data
+    try:
+        return (
+            int(cpu),
+            float(ts),
+            str(task),
+            int(pid),
+            str(event),
+            None if prev_state is None else str(prev_state),
+            None if next_task is None else str(next_task),
+            None if next_pid is None else int(next_pid),
+        )
+    except (TypeError, ValueError) as exc:
+        raise CutInTokenError("malformed cut-in id") from exc
 
 
 @dataclass(frozen=True)

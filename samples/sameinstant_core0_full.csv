@@ -1,0 +1,5 @@
+cpu,ts,task,pid,event,prev_state,next_task,next_pid
+0,1.000000,worker,4242,sched_switch,S,idle,0
+0,2.000000,worker,4242,sched_wakeup,,,
+0,5.000000,idle,0,sched_switch,R,worker,4242
+0,5.900000,worker,4242,sched_switch,R,idle,0

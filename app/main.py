@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .analysis import analyze, candidate_cut_ins
+from .analysis import CutInStale, analyze, analyze_anchored, candidate_cut_ins
 from .ftrace import CORE_LABELS, CsvError, Segment, parse_csv, parse_gaps
 from .store import Store
 
@@ -126,10 +126,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
         _capture(capture_id)
         return {"cut_ins": candidate_cut_ins(thread, pid, store.all_segments(capture_id))}
     @app.get("/api/captures/{capture_id}/waits")
-    def waits(capture_id: str, thread: str, ts: float, pid: int | None = None):
+    def waits(
+        capture_id: str,
+        thread: str,
+        pid: int | None = None,
+        ts: float | None = None,
+        cut_in_id: str | None = None,
+    ):
         _capture(capture_id)
+        if not cut_in_id and ts is None:
+            raise HTTPException(
+                status_code=422, detail="ts is required unless cut_in_id is given"
+            )
+        # One read: existence check, start search and coverage verification all
+        # run against this same committed snapshot.
+        segments = store.all_segments(capture_id)
         try:
-            result = analyze(thread, pid, ts, store.all_segments(capture_id))
+            if cut_in_id:
+                # Pinned list selection: answer for that exact switch-in, or
+                # 409 once uploads deleted/rewrote it — never a neighbouring one.
+                result = analyze_anchored(thread, pid, cut_in_id, segments)
+            else:
+                # Manual timestamp / legacy callers: latest switch-in <= ts.
+                result = analyze(thread, pid, ts, segments)
+        except CutInStale as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "cut-in-stale",
+                    "reason": exc.reason,
+                    "message": "所选切入记录已被删除或改写，请重新选择后再查询。",
+                },
+            ) from exc
         except Exception as exc:  # analysis must never 500 on odd data
             return JSONResponse(status_code=422, content={"detail": f"analysis failed: {exc}"})
         return result.as_dict()

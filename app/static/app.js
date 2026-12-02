@@ -12,9 +12,16 @@ async function api(path, opts) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? body);
-    throw new Error(`${res.status}: ${detail}`);
+    const err = new Error(`${res.status}: ${detail}`);
+    err.status = res.status;
+    err.body = body;
+    throw err;
   }
   return body;
+}
+
+function showResultHint(text) {
+  $("#result").innerHTML = `<span class="hint">${text}</span>`;
 }
 
 function fmt(v) {
@@ -48,6 +55,9 @@ $("#upload-form").addEventListener("submit", async (ev) => {
     setMsg(`已写入 cpu ${out.core} · ${out.records} 条记录 · [${fmt(out.covered_start)}, ${fmt(out.covered_end)})`, "ok");
     await reloadSegments();
     await reloadThreads();
+    // The committed evidence changed: any result on screen described the old
+    // excerpt set. Drop it and force a fresh, re-pinned query.
+    showResultHint("摘录已换档，旧结果已清除：请重新选择切入记录后查询（若所选记录已被删除或改写，候选列表中也不会再有它）。");
   } catch (err) {
     setMsg(`上传失败，旧档保留：${err.message}`, "err");
   } finally {
@@ -121,7 +131,7 @@ async function reloadCutIns() {
       return;
     }
     sel.innerHTML = data.cut_ins.map((c) =>
-      `<option value="${c.ts}">${fmt(c.ts)} s · cpu ${c.core} · 自 ${c.from_thread}</option>`
+      `<option value="${c.id}">${fmt(c.ts)} s · cpu ${c.core} · 自 ${c.from_thread}${c.from_pid != null ? ` (pid ${c.from_pid})` : ""}</option>`
     ).join("");
     $("#ts-manual").value = "";
   } catch (err) {
@@ -163,23 +173,45 @@ function resultHtml(w) {
 $("#query").addEventListener("click", async () => {
   const cid = capture();
   const t = selectedThread();
-  const ts = $("#ts-manual").value || $("#cut-in").value;
-  if (!t || !ts) {
-    $("#result").innerHTML = `<span class="hint">先选线程和切入时段。</span>`;
+  const manual = $("#ts-manual").value.trim();
+  const cutInId = $("#cut-in").value;
+  if (!t) {
+    showResultHint("先选线程。");
     return;
   }
+  if (!manual && !cutInId) {
+    showResultHint("先从候选里选一条切入记录，或在精确秒数里手填时刻。");
+    return;
+  }
+  const base = `/api/captures/${encodeURIComponent(cid)}/waits?thread=${encodeURIComponent(t.thread)}${t.pid != null ? `&pid=${t.pid}` : ""}`;
   try {
-    const q = `thread=${encodeURIComponent(t.thread)}&ts=${encodeURIComponent(ts)}${t.pid != null ? `&pid=${t.pid}` : ""}`;
-    const w = await api(`/api/captures/${encodeURIComponent(cid)}/waits?${q}`);
+    let w;
+    if (manual) {
+      // Manual timestamp keeps the original rule: latest switch-in <= ts.
+      w = await api(`${base}&ts=${encodeURIComponent(manual)}`);
+    } else {
+      // Pinned to the exact candidate (core included), so same-instant
+      // switch-ins on the two cores can never answer for each other.
+      w = await api(`${base}&cut_in_id=${encodeURIComponent(cutInId)}`);
+    }
     $("#result").innerHTML = resultHtml(w);
   } catch (err) {
-    $("#result").innerHTML = `<span class="hint">查询失败：${err.message}</span>`;
+    if (err.status === 409 && err.body && err.body.detail && err.body.detail.code === "cut-in-stale") {
+      $("#cut-in").value = "";
+      showResultHint("所选切入记录已被删除或改写，请重新选择后再查询。正在刷新候选列表…");
+      await reloadCutIns();
+    } else {
+      showResultHint(`查询失败：${err.message}`);
+    }
   }
 });
 
 $("#refresh-all").addEventListener("click", async () => {
   await reloadSegments();
   await reloadThreads();
+  // Another page/tab may have replaced excerpts while this page was open:
+  // don't keep describing a result that might already be stale.
+  showResultHint("已按当前已提交数据刷新：请重新选择切入记录后查询。");
 });
 
 reloadSegments();

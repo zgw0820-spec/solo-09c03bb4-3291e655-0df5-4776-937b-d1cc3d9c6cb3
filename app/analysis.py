@@ -20,7 +20,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .ftrace import CORE_LABELS, Coverage, Record, Segment, sort_records, unique_records
+from .ftrace import (
+    CORE_LABELS,
+    Coverage,
+    Record,
+    Segment,
+    CutInTokenError,
+    decode_cut_in_id,
+    encode_cut_in_id,
+    sort_records,
+    unique_records,
+)
 
 RUNNABLE = {"R", "R+"}
 
@@ -55,8 +65,34 @@ class Wait:
         }
 
 
+class CutInStale(LookupError):
+    """The pinned switch-in record is gone from or rewritten in the evidence."""
+
+    def __init__(self, reason: str = "cut-in-not-in-evidence"):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _core_coverage(segments: list[Segment]) -> dict[str, Coverage]:
     return {c: Coverage.from_segments(s for s in segments if s.core == c) for c in CORE_LABELS}
+
+
+def _thread_records(thread: str, pid: int | None, segments: list[Segment]) -> list[Record]:
+    relevant = [
+        r
+        for r in unique_records(segments)
+        if (r.task == thread and (pid is None or r.pid == pid))
+        or (r.event == "switch" and r.next_task == thread and (pid is None or r.next_pid in (None, pid)))
+    ]
+    return sort_records(relevant)
+
+
+def _latest_cut_in(recs: list[Record], thread: str, target_ts: float) -> Record | None:
+    cut_in: Record | None = None
+    for r in recs:
+        if r.event == "switch" and r.next_task == thread and r.ts <= target_ts:
+            cut_in = r  # records are ascending, so this ends at the latest one
+    return cut_in
 
 
 def analyze(
@@ -65,24 +101,56 @@ def analyze(
     target_ts: float,
     segments: list[Segment],
 ) -> Wait:
-    """Timing query for the thread's last switch-in at or before ``target_ts``."""
-    relevant = [
-        r
-        for r in unique_records(segments)
-        if (r.task == thread and (pid is None or r.pid == pid))
-        or (r.event == "switch" and r.next_task == thread and (pid is None or r.next_pid in (None, pid)))
-    ]
-    recs = sort_records(relevant)
+    """Timing query for the thread's last switch-in at or before ``target_ts``.
 
-    cut_in: Record | None = None
-    for r in recs:
-        if r.event == "switch" and r.next_task == thread and r.ts <= target_ts:
-            cut_in = r  # records are ascending, so this ends at the latest one
+    This keeps the original manual-timestamp/API rule: with several switch-ins
+    at the same instant on different cores, the tie is resolved by record
+    order, and callers that only name a time cannot distinguish them. Use
+    :func:`analyze_anchored` with a cut-in pin token to target one exact
+    record.
+    """
+    recs = _thread_records(thread, pid, segments)
+    cut_in = _latest_cut_in(recs, thread, target_ts)
     if cut_in is None:
         return Wait(
             thread, pid, None, target_ts, None, "none", None, "?",
             "needs_review", "no-switch-in-evidence",
         )
+    return _analyze_cut_in(thread, pid, cut_in, recs, segments)
+
+
+def analyze_anchored(
+    thread: str,
+    pid: int | None,
+    cut_in_id: str,
+    segments: list[Segment],
+) -> Wait:
+    """Timing query pinned to the exact switch-in the operator selected.
+
+    The token, the existence check, the start search and the dual-core
+    coverage check all run against the *same* committed snapshot
+    (``segments``). If the pinned record was deleted or rewritten by an
+    upload, :class:`CutInStale` is raised so the caller can ask the operator
+    to re-select instead of silently answering about another cut-in.
+    """
+    try:
+        identity = decode_cut_in_id(cut_in_id)
+    except CutInTokenError as exc:
+        raise CutInStale("cut-in-not-in-evidence") from exc
+    recs = _thread_records(thread, pid, segments)
+    cut_in = next((r for r in recs if r.identity() == identity), None)
+    if cut_in is None or cut_in.event != "switch" or cut_in.next_task != thread:
+        raise CutInStale()
+    return _analyze_cut_in(thread, pid, cut_in, recs, segments)
+
+
+def _analyze_cut_in(
+    thread: str,
+    pid: int | None,
+    cut_in: Record,
+    recs: list[Record],
+    segments: list[Segment],
+) -> Wait:
     core = str(cut_in.cpu)
 
     prev_switch: Record | None = None
@@ -142,12 +210,18 @@ def analyze(
 
 
 def candidate_cut_ins(thread: str, pid: int | None, segments: list[Segment]) -> list[dict]:
-    """Switch-ins of a thread, newest first, for the UI picker."""
+    """Switch-ins of a thread, newest first, for the UI picker.
+
+    Each candidate carries an opaque ``id`` pinning the concrete record
+    (including its core), so two switch-ins sharing one timestamp on both
+    cores stay distinguishable when the operator clicks one of them.
+    """
     out: list[dict] = []
     for r in unique_records(segments):
         if r.event == "switch" and r.next_task == thread and (pid is None or r.next_pid in (None, pid)):
             out.append(
                 {
+                    "id": encode_cut_in_id(r),
                     "ts": r.ts,
                     "core": str(r.cpu),
                     "from_thread": r.task,

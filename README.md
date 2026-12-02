@@ -46,8 +46,16 @@ cpu,ts,task,pid,event,prev_state,next_task,next_pid
 
 ## 判定规则
 
-选线程 + 切入时段（时间点取该线程最近一次 `next_task = 本线程` 的 switch，且
-`ts <= 选中时刻`）：
+选线程 + 切入记录（候选列表里的每条切入都带一个不透明 `id`，锁定**具体那一条**
+switch 记录，连同所在核；同一时刻两核各有一条切入时也不会互相顶替）：
+
+- **列表点选**：网页把候选的 `id` 作为 `cut_in_id` 提交，后端在**同一份已提交数据**里
+  先确认该记录是否还在、再找等待起点并核对两核覆盖，结果必然对应选中的那条切入。
+- **手填时刻 / 旧 API（只给 `ts`）**：规则不变——取该线程最近一次
+  `next_task = 本线程` 且 `ts <= 给定时刻` 的 switch；同刻多核时按记录顺序取一条，
+  调用方不区分具体哪条。
+
+等待计时规则：
 
 1. **切出时仍可运行**（`prev_state ∈ {R, R+}`）→ 从切出时刻开始计等待。
 2. **睡眠**（`S/D/I…`）→ 从睡眠后的**首次** `sched_wakeup` 开始计时；若该唤醒发生在
@@ -70,6 +78,18 @@ cpu,ts,task,pid,event,prev_state,next_task,next_pid
 - **更新期间照常查询**：SQLite WAL + 每条查询独立连接；提交前读方看旧集，提交后看
   新集并重新判定（覆盖范围和事件一起重算）。
 
+### 换档后已选切入记录怎么处理
+
+网页上传成功（换档）后会**清掉页面上的旧结果并提示重新选择**，因为旧结果描述的是上一
+版摘录。随后对选中记录的每次查询都拿 `cut_in_id` 到当前已提交数据里核对：
+
+- **记录还在**（哪怕原整档已替换、只剩某份重叠补档里的同一条副本）→ 用**当前证据**
+  重新计算等待起点与两核覆盖，返回最新判定。
+- **记录被删或被改写**（switch 行的任一字段变化即视为另一条记录）→ 返回
+  `409 cut-in-stale`，**不会**悄悄改答更早或同刻的另一次切入；网页提示"请重新选择"、
+  清空选择并刷新候选列表。
+- 手填 `ts` 的调用不锁定记录，仍按"不晚于该时刻的最近一次切入"的旧规则应答。
+
 ## 样例（可试跑补档）
 
 ```sh
@@ -88,6 +108,21 @@ curl -s 'localhost:8000/api/captures/demo/waits?thread=worker&ts=5.3'
 
 样例里的 `worker`：0.20 在核 0 睡眠 → 0.70 在核 1 被唤醒 → 5.30 在核 1 切入。
 
+### 同刻切入 + 跨页换档样例
+
+```sh
+docker compose up --build -d
+./samples/demo_sameinstant.sh           # 端到端跑下面两个场景，全程真实 HTTP
+```
+
+`sameinstant_*.csv` 构造了 `worker` 在 **5.0s 同时切入核 0 和核 1** 的数据，脚本演示：
+
+- 场景 A：候选里两条 5.0 切入各有独立 `id`，点核 0 查核 0、点核 1 查核 1，互不串；
+  手填 `ts=5.0` 仍走"最近一次不晚于该时刻"的旧规则。
+- 场景 B：另一页换档——整份替换后用重叠补档把同一条记录加回来（只剩补档副本也照算）、
+  再用同范围补档删掉它（`409 cut-in-stale`，不回退更早切入）、以及把该时刻切入改写
+  （同样 `409`，改写后的新记录有自己的新 `id`）。
+
 ## HTTP 接口
 
 | 方法 | 路径 | 用途 |
@@ -96,8 +131,16 @@ curl -s 'localhost:8000/api/captures/demo/waits?thread=worker&ts=5.3'
 | POST | `/api/captures/{cid}/segments` | 上传/补传/替换一份单核摘录 |
 | GET | `/api/captures/{cid}/segments` | 当前有效档 |
 | GET | `/api/captures/{cid}/threads` | 出现过的线程 |
-| GET | `/api/captures/{cid}/cut-ins?thread=` | 切入候选（新到旧） |
-| GET | `/api/captures/{cid}/waits?thread=&ts=&pid=` | 等待判定 |
+| GET | `/api/captures/{cid}/cut-ins?thread=&pid=` | 切入候选（新到旧），每条带不透明 `id` |
+| GET | `/api/captures/{cid}/waits?thread=&pid=&cut_in_id=` | **点选**：按锁定的具体切入记录判定 |
+| GET | `/api/captures/{cid}/waits?thread=&pid=&ts=` | **手填/旧 API**：最近一次 `ts` 不晚于给定时刻的切入 |
+
+`cut_in_id` 对应的记录已删除或被改写时，`waits` 返回 `409`：
+
+```json
+{"detail": {"code": "cut-in-stale", "reason": "cut-in-not-in-evidence",
+            "message": "所选切入记录已被删除或改写，请重新选择后再查询。"}}
+```
 
 ## 测试
 
